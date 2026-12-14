@@ -4,6 +4,7 @@
 **Title:** ACID Relational Store + Append-Only Event Log + Blob Artifact Store (PostgreSQL Prod / SQLite Local Dev Profile)  
 **Status:** Proposed  
 **Date:** 2026-12-15  
+**Revision:** 1.1 (Hardened per `CON-ARCH-002`: strict SQLite single-process boundary & retention split)  
 **Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §9, §14.2  
 
 ---

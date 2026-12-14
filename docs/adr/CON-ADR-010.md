@@ -1,10 +1,11 @@
 # CON-ADR-010 — Human Approval Architecture
 
 **ADR ID:** CON-ADR-010  
-**Title:** Durable Checkpoint Suspension with Cryptographic Payload Hashing and Single-Use Approval Grants  
+**Title:** Durable Checkpoint Suspension with Cryptographic JCS Payload Hashing and Single-Use Approval Grants  
 **Status:** Proposed  
 **Date:** 2026-12-15  
-**Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §8  
+**Revision:** 1.2 (Hardened per `TASK 003B`: edited-payload new grant/nonce binding & replay purity)  
+**Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §4.8, §8  
 
 ---
 
@@ -13,7 +14,8 @@ Under `PDEC-003`, approval-gated execution is Conductor's default model. Workflo
 
 ## Decision Drivers
 - Zero worker resource consumption while waiting for human approval.
-- Cryptographic binding between what the human reviewed and what actually executes (`SEC-005`).
+- Cryptographic binding (RFC 8785 JCS + SHA-256) across workspace, run, task, tool identity/version, canonical arguments, policy version, expiry, nonce, and payload hash (`SEC-005`).
+- Single-use enforcement: historical approvals never authorize new executions or live replays.
 - Clean concurrency safety if multiple reviewers click approve simultaneously or a run is cancelled mid-wait.
 
 ## Options Considered
@@ -31,8 +33,8 @@ Adopt **Option A (Durable State Suspension + Cryptographic Payload Hashing)**.
 
 ## Consequences
 - Every `ApprovalRequest` stores `canonical_payload_json`, `payload_sha256`, `diff_preview`, `risk_tier`, `expires_at`, and `status`.
-- Submitting a decision performs an atomic `UPDATE ... WHERE status = 'PENDING'` plus `expected_payload_sha256` match, returning `409 Conflict` on duplicate/stale submissions.
-- `approve_with_edits` re-validates edited arguments through `COMP-06` schema & static deny checks before re-hashing and resuming.
+- Submitting a decision performs an atomic `UPDATE ... WHERE status = 'PENDING' AND expires_at > NOW()` plus `expected_payload_sha256` match, returning `409 Conflict` on duplicate/stale submissions.
+- `approve_with_edits` re-validates edited arguments through `COMP-06` schema & static deny checks, generates a **new** `nonce` and `edited_payload_sha256` binding the exact edited `ExternalOperation` payload, and atomically updates `ExternalOperation` (`PREPARED/APPROVED` with `edited_payload_sha256`) before resuming—ensuring the runtime executes **only** the exact edited payload reviewed and approved.
 
 ## Risks
 - External target state drifting between approval request creation and human approval hours later. *Mitigation:* Enforce configurable `expires_at` TTLs and surface staleness warnings in `UX-004`.

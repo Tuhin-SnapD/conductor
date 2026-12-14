@@ -1,14 +1,25 @@
 # CON-ARCH-001 — Conductor System Architecture Specification
 
 **Document ID:** CON-ARCH-001  
-**Status:** Proposed (Pending Owner & Architecture Review)  
+**Status:** Proposed (Pending Technical Spike, Architecture Review & Owner Approval)  
 **Date:** 2026-12-15  
+**Revision:** 1.2 (Hardened per `TASK 003B`)  
 **Governance:**  
 - **Project Owner:** Tuhin (Final Approval Authority)  
 - **Architecture Reviewer / Tech Lead:** ChatGPT  
 - **Author:** Architecture Documentation Engineer  
 **Authoritative Inputs:** `CON-PRD-001` (Approved), [CON-DEC-001](../decisions/CON-DEC-001.md) (Approved), `CON-RECON-001` (Environmental Evidence)  
-**Related ADRs:** [CON-ADR-001](../adr/CON-ADR-001.md) through [CON-ADR-014](../adr/CON-ADR-014.md)
+**Related ADRs:** [CON-ADR-001](../adr/CON-ADR-001.md) through [CON-ADR-015](../adr/CON-ADR-015.md)
+
+---
+
+## Revision History
+
+| Version | Date | Summary |
+| :--- | :--- | :--- |
+| 1.0 | 2026-12-15 | Initial proposed system architecture specification covering `COMP-01`–`COMP-12`, `DIAG-01`–`DIAG-11`, and `CON-ADR-001`–`CON-ADR-014`. |
+| 1.1 | 2026-12-15 | Hardened per `CON-ARCH-002`: validated runtime strategy (`CON-ADR-003` + bounded spike), added `ExternalOperation` protocol (`CON-ADR-015`), worker fencing tokens, transactional outbox guarantees, cancellation/compensation contracts, atomic budget reservation, 7-layer memory deletion, SQLite/Postgres parity boundaries, V1 API key security, JCS/SHA-256 fixes, unified state machines, and event/trace retention split. |
+| 1.2 | 2026-12-15 | Hardened per `TASK 003B`: added `LLMReservation` uncertain in-flight budget accounting, unified DB fencing across Custom & Temporal prototypes, Case 1/Case 2 `ExternalOperation` crash windows, `MemoryDeletionJob` 7-surface lifecycle, authoritative 6-entity state-transition tables, V1 API/CLI reconciliation endpoints, fixed §4.4 duplicate heading (`§4.9`), synced `CON-ADR-003` v1.2 gates/spike criteria, and updated verified Git repo baseline. |
 
 ---
 
@@ -17,7 +28,7 @@
 This specification defines the logical and technical architecture for **Conductor**, a public, Apache-2.0-licensed, Python-first **Multi-Agent Orchestration and Execution Platform**.
 
 - **Normative Requirements Source:** `CON-PRD-001` (`FR-001`–`FR-076`, `SEC-001`–`SEC-010`, `NFR-001`–`NFR-010`, `UX-001`–`UX-006`) and `CON-DEC-001` (`PDEC-001`–`PDEC-006`).
-- **Environmental Baseline (`CON-RECON-001`):** Workspace currently resides at `C:\Users\tuhin\OneDrive\Desktop\Conductor` (empty, uninitialized Git) with approved relocation target `C:\dev\Conductor` (`PDEC-006`). Host environment has Python `3.12.10`, `uv 0.13.13`, `pip 26.2.1`, Node.js `v24.22.3`, and Docker Desktop binaries (`docker 29.9.3`, `docker-compose v5.7.1`), with host Docker daemon and Windows services unverified inside sandbox (`UNAVAILABLE`).
+- **Environmental & Repository Baseline:** `CON-RECON-001` initially inspected an empty, uninitialized directory at `C:\Users\tuhin\OneDrive\Desktop\Conductor` on Windows (`Python 3.12.10`, `uv 0.13.13`, `pip 26.2.1`, Node.js `v24.22.3`, Docker Desktop binaries `29.9.3`, host daemon `UNAVAILABLE` inside sandbox). Subsequently (via explicit owner request), Git was initialized at `C:\Users\tuhin\OneDrive\Desktop\Conductor` on branch `main` with remote `origin` (`git@github.com:Tuhin-SnapD/conductor.git`) containing architecture documentation only. Approved workspace relocation target remains `C:\dev\Conductor` (`PDEC-006`, pending host move).
 - **Governance Rule:** Every technology selection and structural decision in this document is **Proposed** until accepted by the Project Owner. No source code or infrastructure is created by this task.
 
 ### Stable Component Identifiers
@@ -26,7 +37,7 @@ This specification defines the logical and technical architecture for **Conducto
 | :--- | :--- | :--- | :--- |
 | **COMP-01** | API Gateway & Control Plane Service | Control Plane | `FR-066`–`FR-069`, `SEC-006` |
 | **COMP-02** | Python SDK & CLI Client | Control Plane / Authoring | `FR-066`, `FR-069`, `UX-001`–`UX-002` |
-| **COMP-03** | Operational Web Console | Control Plane | `FR-070`–`FR-073`, `UX-005` |
+| **COMP-03** | Operational Web Console | Control Plane | `FR-070`–`FR-073`, `UX-005`, `PDEC-002` *(V1 Operational Console: Proposed `Should have` pending `ARCH-Q-001`)* |
 | **COMP-04** | Workflow Orchestration Engine | Execution Plane (Core) | `FR-009`–`FR-016`, `FR-042`–`FR-049`, `FR-063`–`FR-065` |
 | **COMP-05** | Agent Runtime & Delegation Coordinator | Execution Plane | `FR-001`–`FR-008`, `FR-017`–`FR-019` |
 | **COMP-06** | Policy Gateway & Tool Runtime | Execution Plane (Security Boundary) | `FR-029`–`FR-036`, `SEC-002`–`SEC-004` |
@@ -196,10 +207,11 @@ Conductor defines formal Python Protocols / ABC extension points (`NFR-007`) wit
 | **Agent Instance** | A runtime instantiation of an `AgentDefinition` bound to a specific `WorkflowRun` (and optionally a `Task`), holding its live lifecycle state, turn counter, and local scratchpad. | Ephemeral to a `WorkflowRun` / `Task`; destroyed or archived on completion. |
 | **Task** | A discrete unit of work inside a `WorkflowRun` (static graph node or dynamically delegated sub-task) assigned to an `AgentInstance` or deterministic tool step, with explicit inputs, sub-budget, and output schema. | Child of `WorkflowRun` (and optionally parent `Task`); supports DAG dependencies. |
 
-### 3.2 Agent Lifecycle & States
-`CREATED -> READY -> RUNNING -> (WAITING_TOOL | WAITING_APPROVAL | PAUSED) -> (COMPLETED | FAILED | CANCELLED | TERMINATED)`
+### 3.2 Agent Lifecycle & States (Unified with Task & Run Models)
+`CREATED -> READY -> RUNNING -> (WAITING_TOOL | WAITING_APPROVAL | PAUSED | RECOVERING | CANCELLING) -> (COMPLETED | FAILED | REQUIRES_RECONCILIATION | CANCELLED | TERMINATED)`
 - `WAITING_APPROVAL` and `PAUSED` suspend active compute and do **not** burn `active_execution_timeout_seconds`; separate `approval_expiry_seconds` governs wait duration (`FR-002`, `FR-037`).
-- Every state transition is emitted as an execution event and persisted with timestamp and reason.
+- `CANCELLING` is entered when cancellation is requested while a non-cancellable external operation or sandboxed subprocess is tearing down; it transitions to `CANCELLED` (or `REQUIRES_RECONCILIATION` if an external dispatch outcome is unknown) once teardown settles.
+- Every state transition is emitted as an execution event and persisted with `fence_token`, timestamp, and reason.
 
 ### 3.3 Isolation, Delegation, Communication & Limits
 - **Execution Isolation (`CON-ADR-004`):**
@@ -221,24 +233,111 @@ Workflows are authored via the Python SDK (`PDEC-001`) as typed directed graphs 
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING: "Run submitted"
-    PENDING --> RUNNING: "Worker claims run"
+    [*] --> PENDING: "Run submitted (or live-replay fork)"
+    PENDING --> RUNNING: "Worker claims run with fence_token"
     RUNNING --> WAITING_APPROVAL: "Policy requires HITL gate"
     RUNNING --> PAUSED: "Operator pause"
     WAITING_APPROVAL --> RUNNING: "Approved or Edited"
-    WAITING_APPROVAL --> CANCELLED: "Rejected (abort) or Expired"
+    WAITING_APPROVAL --> CANCELLING: "Rejected (abort) or Expired"
     WAITING_APPROVAL --> RUNNING: "Rejected (route feedback)"
     PAUSED --> RUNNING: "Operator resume"
-    PAUSED --> CANCELLED: "Operator cancel"
-    RUNNING --> RECOVERING: "Transient failure / crash"
+    PAUSED --> CANCELLING: "Operator cancel"
+    RUNNING --> RECOVERING: "Transient failure / lease expiry"
     RECOVERING --> RUNNING: "Retry or checkpoint resume"
+    RECOVERING --> REQUIRES_RECONCILIATION: "Non-idempotent external outcome unknown"
     RECOVERING --> FAILED: "Retries exhausted / fatal"
-    RUNNING --> CANCELLED: "Abort / budget cap"
+    REQUIRES_RECONCILIATION --> RUNNING: "Operator confirms succeeded (no re-dispatch)"
+    REQUIRES_RECONCILIATION --> COMPENSATING: "Operator triggers compensation"
+    REQUIRES_RECONCILIATION --> FAILED: "Operator marks failed"
+    RUNNING --> CANCELLING: "Cancel requested / budget cap"
+    CANCELLING --> REQUIRES_RECONCILIATION: "In-flight external dispatch uncertain"
+    CANCELLING --> CANCELLED: "All branches & tools settled"
+    RUNNING --> COMPENSATING: "Failure policy triggers compensation"
+    FAILED --> COMPENSATING: "Operator triggers compensation"
+    COMPENSATING --> FAILED: "Compensation succeeded -> original failure"
+    COMPENSATING --> COMPENSATION_FAILED: "Compensation step failed"
+    COMPENSATING --> REQUIRES_RECONCILIATION: "Compensation outcome unknown"
     RUNNING --> COMPLETED: "Terminal node succeeded"
-    FAILED --> RUNNING: "Explicit operator replay"
     COMPLETED --> [*]
+    FAILED --> [*]
     CANCELLED --> [*]
+    COMPENSATION_FAILED --> [*]
 ```
+
+*(Replay Semantics Rule: `cached_replay` runs as a read-only virtual reconstruction session without reopening the run; `live_replay_from_checkpoint` spawns a **new forked `WorkflowRun`** in `PENDING` referencing `parent_run_id` and `forked_from_checkpoint_seq` rather than reopening terminal runs.)*
+
+### 4.1.1 Authoritative State-Transition Tables
+
+#### 1. `WorkflowRun` Lifecycle
+| State | Terminal? | Legal Next States & Guards |
+| :--- | :---: | :--- |
+| `PENDING` | No | `RUNNING` (worker claim + `fence_token`), `CANCELLING` (cancel before start) |
+| `RUNNING` | No | `WAITING_APPROVAL`, `PAUSED`, `RECOVERING`, `REQUIRES_RECONCILIATION`, `CANCELLING`, `COMPENSATING`, `COMPLETED`, `FAILED` |
+| `WAITING_APPROVAL` | No | `RUNNING` (valid `ApprovalRequest` grant or rejection-with-feedback), `CANCELLING` (abort/expiry/cancel) |
+| `PAUSED` | No | `RUNNING` (resume when `cancel_requested_at IS NULL`), `CANCELLING` |
+| `RECOVERING` | No | `RUNNING` (retry/resume), `REQUIRES_RECONCILIATION`, `FAILED`, `CANCELLING` |
+| `REQUIRES_RECONCILIATION` | No | `RUNNING` (operator confirms `SUCCEEDED` -> advances without re-dispatch, or authorizes new op), `COMPENSATING`, `FAILED`, `CANCELLING` |
+| `CANCELLING` | No | `CANCELLED` (all branches/ops settled), `REQUIRES_RECONCILIATION` (uncertain in-flight dispatch) |
+| `COMPENSATING` | No | `FAILED` (all compensations succeeded; preserves run failure outcome), `COMPENSATION_FAILED`, `REQUIRES_RECONCILIATION` |
+| `COMPLETED` | **Yes** | *(None — live replay forks a new `WorkflowRun`)* |
+| `FAILED` | **Yes*** | `COMPENSATING` (explicit operator-triggered compensation only; live replay forks a new `WorkflowRun`) |
+| `CANCELLED` | **Yes** | *(None)* |
+| `COMPENSATION_FAILED` | **Yes** | *(None — requires manual external remediation; recorded in `AuditEvent`)* |
+
+#### 2. `Task` Lifecycle
+| State | Terminal? | Legal Next States & Guards |
+| :--- | :---: | :--- |
+| `PENDING` | No | `READY` (upstream DAG deps met), `CANCELLED` (upstream/run cancelled) |
+| `READY` | No | `RUNNING` (worker claim increments `fence_token`), `CANCELLED` |
+| `RUNNING` | No | `WAITING_APPROVAL`, `PAUSED`, `RETRYING`, `REQUIRES_RECONCILIATION`, `CANCELLING`, `COMPLETED`, `FAILED` |
+| `WAITING_APPROVAL` | No | `RUNNING` (approved/edited/feedback), `CANCELLING` (abort/expired) |
+| `PAUSED` | No | `RUNNING` (resumed), `CANCELLING` |
+| `RETRYING` | No | `READY` (backoff elapsed + budget check), `FAILED` (max retries/budget exhausted), `CANCELLING` |
+| `REQUIRES_RECONCILIATION` | No | `RUNNING` (operator confirms `SUCCEEDED` -> task continues/completes without re-dispatch, or authorizes retry_new_op), `FAILED`, `CANCELLING` |
+| `CANCELLING` | No | `CANCELLED` (settled), `REQUIRES_RECONCILIATION` (in-flight op uncertain) |
+| `COMPLETED` | **Yes** | *(None)* |
+| `FAILED` | **Yes** | *(None)* |
+| `CANCELLED` | **Yes** | *(None)* |
+
+#### 3. `AgentInstance` Lifecycle
+| State | Terminal? | Legal Next States & Guards |
+| :--- | :---: | :--- |
+| `CREATED` | No | `READY`, `CANCELLED` |
+| `READY` | No | `RUNNING`, `CANCELLED` |
+| `RUNNING` | No | `WAITING_TOOL`, `WAITING_APPROVAL`, `PAUSED`, `RECOVERING`, `CANCELLING`, `COMPLETED`, `FAILED`, `TERMINATED` |
+| `WAITING_TOOL` | No | `RUNNING` (tool returned), `RECOVERING` (timeout/crash), `REQUIRES_RECONCILIATION`, `CANCELLING` |
+| `WAITING_APPROVAL` | No | `RUNNING`, `CANCELLING` |
+| `PAUSED` | No | `RUNNING`, `CANCELLING` |
+| `RECOVERING` | No | `RUNNING`, `REQUIRES_RECONCILIATION`, `FAILED`, `TERMINATED` |
+| `REQUIRES_RECONCILIATION` | No | `RUNNING`, `FAILED`, `CANCELLING` |
+| `CANCELLING` | No | `CANCELLED`, `REQUIRES_RECONCILIATION`, `TERMINATED` |
+| `COMPLETED` / `FAILED` / `CANCELLED` / `TERMINATED` | **Yes** | *(None — `TERMINATED` denotes guardrail/forced kill such as `max_steps`)* |
+
+#### 4. `ExternalOperation` Lifecycle
+| State | Terminal? | Legal Next States & Guards |
+| :--- | :---: | :--- |
+| `PREPARED` | No | `APPROVED` (policy-auto or HITL grant), `CANCELLED` |
+| `APPROVED` | No | `DISPATCHED` (pre-network ACID commit + `fence_token`), `CANCELLED` |
+| `DISPATCHED` | No | `SUCCEEDED`, `FAILED` (confirmed pre-effect / deterministic error), `OUTCOME_UNKNOWN` (timeout/lease expiry) |
+| `OUTCOME_UNKNOWN` | No | `SUCCEEDED` (`reconcile()` probe confirms), `FAILED` (`reconcile()` confirms never executed), `DISPATCHED` (only if `idempotent && supports_provider_idempotency_key`), `REQUIRES_RECONCILIATION` |
+| `REQUIRES_RECONCILIATION` | No | `SUCCEEDED` (operator confirms executed -> **no re-dispatch**), `FAILED` (operator confirms not executed / failed), `CANCELLED` |
+| `SUCCEEDED` / `FAILED` / `CANCELLED` | **Yes** | *(None — if operator authorizes retry after `FAILED`, a new `op_id` is created)* |
+
+#### 5. `ApprovalRequest` Lifecycle
+| State | Terminal? | Legal Next States & Guards |
+| :--- | :---: | :--- |
+| `PENDING` | No | `APPROVED`, `APPROVED_EDITED`, `REJECTED`, `EXPIRED` (`expires_at <= NOW()`), `CANCELLED` (run cancelled) |
+| `APPROVED` / `APPROVED_EDITED` / `REJECTED` / `EXPIRED` / `CANCELLED` | **Yes** | *(Single-use enforced atomically via `WHERE status = 'PENDING'`)* |
+
+#### 6. `CompensationExecution` Lifecycle (Per Compensable Step)
+| State | Terminal? | Legal Next States & Guards |
+| :--- | :---: | :--- |
+| `NOT_NEEDED` | **Yes** | *(Default when step never committed external effect)* |
+| `PENDING` | No | `WAITING_APPROVAL` (if compensation `risk_tier` is `high`/`critical`), `RUNNING`, `CANCELLED` |
+| `WAITING_APPROVAL` | No | `RUNNING` (approved), `CANCELLED` (rejected/expired -> parent enters `COMPENSATION_FAILED`) |
+| `RUNNING` | No | `SUCCEEDED`, `COMPENSATION_FAILED`, `REQUIRES_RECONCILIATION` |
+| `REQUIRES_RECONCILIATION` | No | `SUCCEEDED`, `COMPENSATION_FAILED` |
+| `SUCCEEDED` / `COMPENSATION_FAILED` / `CANCELLED` | **Yes** | *(Never auto-silenced on `COMPENSATION_FAILED`)* |
 
 ### 4.2 Agent Delegation & Communication Sequence (`DIAG-05`)
 
@@ -291,15 +390,81 @@ flowchart TD
     Operator -->|"Cancel"| Cancelled["Mark CANCELLED"]
 ```
 
-**Critical Safety Rule on Retries & Replay:**
-- **Never assume retries or replay are safe for external side effects.**
-  - Only tools explicitly marked `idempotent=true` with a deterministic `idempotency_key = hash(run_id, task_id, step_attempt_group, canonical_args)` may be auto-retried after uncertain network timeouts (`FR-048`).
-  - Non-idempotent external tools (`external_write`, `financial`, `destructive`) fail into `REQUIRES_INTERVENTION` / `FAILED` on post-dispatch uncertain errors rather than blindly double-executing.
-  - **Replay Modes (`PDEC-004`):**
-    1. `cached_replay` *(Default for debugging/audit)*: Reconstructs state from recorded tool/LLM outputs without invoking external APIs.
-    2. `live_replay_from_checkpoint`: Re-runs from selected checkpoint `K`; if downstream steps cross `high`/`critical` side-effecting tools, `COMP-06` re-triggers HITL approval (`REQUIRE_APPROVAL`) unless explicitly waived by an operator policy.
+**Critical Safety Rule on Retries & Replay (Hardened per `PDEC-004`, `CON-ADR-015`):**
+- **Distinguish internal vs. external guarantees:** Conductor guarantees **exactly-once internal state transitions** via ACID database transactions, unique constraints, and monotonic worker fencing tokens (§4.4). Conductor **never claims universal exactly-once external side effects** unless the downstream external provider natively enforces transactional idempotency keys (§4.5).
+- Only tools explicitly marked `idempotent=true` AND `supports_provider_idempotency_key=true` (or pure `read_only` tools) may be auto-retried on post-dispatch timeouts (`FR-048`). Non-idempotent uncertain operations enter `OUTCOME_UNKNOWN -> REQUIRES_RECONCILIATION`.
 
-### 4.4 Workflow Versioning & Compatibility (`FR-063`–`FR-065`)
+### 4.4 Worker Lease Ownership, Unified Fencing Authority & Concurrency Safety (`ARCH-INV-001`–`ARCH-INV-004`)
+
+Every active `Task` attempt is governed by an authoritative, **database-enforced monotonic `fence_token` (`lease_generation` BIGINT)**—regardless of whether `COMP-04` uses the Custom DB scheduler (Prototype A) or Temporal Activities (Prototype B, `CON-ADR-003`):
+
+1. **Distinction Between Temporal Ownership & Conductor DB Authority:**
+   - *Temporal Task/Activity Ownership:* Temporal's server-side activity queues, heartbeat timeouts, and attempt numbers decide *when Temporal schedules a replacement Activity*. They do **not** prevent a timed-out or slow Temporal Activity thread from still executing in Python and attempting stale writes to Conductor's database or dispatching a consequential tool!
+   - *Conductor Authoritative Ownership:* Conductor's PostgreSQL database owns `Task.fence_token` and `Task.active_attempt_id`.
+2. **Atomic Lease / Fence Acquisition (`ARCH-INV-001`):**
+   - *Prototype A (Custom Engine):* Worker claims a runnable `Task` via `FOR UPDATE SKIP LOCKED`, atomically setting `owner_worker_id`, `lease_id`, `lease_expires_at = NOW() + lease_ttl`, and `fence_token = fence_token + 1`.
+   - *Prototype B (Temporal Hybrid):* As the **first step** inside every Temporal Activity (before any LLM call, budget reservation, or tool call), the Activity executes `acquire_fence_token(task_id, temporal_activity_id, attempt)` in `COMP-10`, atomically incrementing `Task.fence_token = fence_token + 1` and updating `active_attempt_id`.
+3. **Heartbeat Renewal (Prototype A) & Lease Expiry:** Workers renew `lease_expires_at` every `lease_ttl / 3` asserting `WHERE task_id = :id AND fence_token = :ft AND status = 'RUNNING'`. If `0` rows match, the worker aborts immediately (`StaleFenceTokenError`).
+4. **Stale Worker / Stale Activity Rejection (`ARCH-INV-002`):** Every `ExternalOperation` pre-dispatch transition (`DISPATCHED`), `Checkpoint` commit, `LLMReservation` settlement, and `TaskResult` commit executes `WHERE task_id = :id AND fence_token = :ft`. If a replacement worker or Temporal retry Activity already incremented `fence_token`, the lingering stale worker/activity fails with `StaleFenceTokenError` (`0` rows affected) **before** performing external I/O or corrupting DB state.
+5. **Duplicate Delivery & Duplicate Checkpoint Prevention (`ARCH-INV-003`):**
+   - `Task` dispatch carries `(task_id, attempt_no)`. Already-claimed or terminal tasks ignore duplicate deliveries.
+   - `Checkpoint` enforces `UNIQUE (run_id, step_seq)` and `UNIQUE (task_id, checkpoint_seq)`.
+6. **Concurrent Pause / Cancel / Resume Serialization (`ARCH-INV-004`):**
+   - `WorkflowRun` carries `state_version` (optimistic concurrency control).
+   - **Precedence invariant:** `cancel` strictly dominates `pause` and `resume`. If `cancel_requested_at IS NOT NULL`, concurrent `resume` returns `409 Conflict`, and active workers transition into `CANCELLING`.
+
+**Representative Failure Timelines:**
+- *Worker/Activity Crash or Stall During LLM Call:* Attempt 1 (`fence_token=1`) holds `LLMReservation` (`IN_FLIGHT`) -> worker stalls/crashes -> lease/activity timeout fires -> Attempt 2 starts and increments `fence_token=2` -> §5.3 transitions Attempt 1's uncertain `LLMReservation` to `UNCERTAIN_IN_FLIGHT` (never blindly zeroing spent budget!) -> if delayed Attempt 1 returns late, `WHERE fence_token = 1` rejects its checkpoint & settlement.
+- *Worker/Activity Timeout During External Tool Call:* Attempt 1 (`fence_token=1`) commits `ExternalOperation = DISPATCHED` before network send -> stalls or crashes -> Attempt 2 (`fence_token=2`) sees `ExternalOperation` already in `DISPATCHED` -> routes to §4.5 crash-window protocol instead of double-dispatching.
+
+### 4.5 External Side-Effect Execution Protocol & Crash Windows (`CON-ADR-015`, `ARCH-INV-005`)
+
+Every consequential tool execution (`local_write`, `external_write`, `destructive`, `financial`) is tracked as a durable **`ExternalOperation`** entity (`PREPARED -> APPROVED -> DISPATCHED -> SUCCEEDED | FAILED | OUTCOME_UNKNOWN -> REQUIRES_RECONCILIATION | CANCELLED`).
+
+- **Identifiers & Canonicalization:**
+  - `op_id`: Unique operation UUID bound to `(run_id, task_id, step_seq, tool_call_index)`.
+  - `idempotency_key`: `SHA-256(workspace_id | run_id | task_id | op_id | tool_version | canonical_args_sha256)` using **RFC 8785 JCS** canonical JSON. Retries of the same `op_id` reuse the identical `idempotency_key`.
+- **Pre-Dispatch Record:** Before outbound network/OS execution, `COMP-06` commits `ExternalOperation.status = 'DISPATCHED'`, `dispatched_at`, `dispatch_attempt`, `fence_token`, and `idempotency_key` (`WHERE op_id = :id AND status = 'APPROVED' AND task_fence_token = :ft`).
+
+#### Explicit Crash-Window Analysis (Safety vs. Liveness Trade-Off)
+Conductor explicitly acknowledges a fundamental distributed-systems **safety-vs-liveness trade-off**: pre-dispatch journaling prioritizes **safety against duplicate external side effects** over automatic liveness when a non-idempotent operation without a read-back probe crashes mid-dispatch. Conductor **never** claims universal exactly-once external side effects without downstream provider guarantees.
+
+| Dimension | **Case 1: `DISPATCHED` Committed, Network Request Never Sent** | **Case 2: Network Request Succeeds, Worker Crashes Before Persisting Result** |
+| :--- | :--- | :--- |
+| **What Conductor Knows** | `ExternalOperation` is `DISPATCHED` with `fence_token`, `dispatched_at`, `idempotency_key`, and `payload_sha256`; worker lease later expired. | Identical DB evidence: `ExternalOperation` is `DISPATCHED` with dead worker lease. |
+| **What Conductor Cannot Know** | Without external evidence, Conductor **cannot distinguish Case 1 from Case 2** from local DB state alone (packet may or may not have left the NIC). | Conductor cannot know whether provider returned `200 OK`, `500`, or dropped the request before processing. |
+| **Provider Idempotency & Probes** | If `reconcile()` probe reports `NOT_FOUND` (explicit negative proof) -> safe to mark `FAILED` and authorize retry. If `idempotent && supports_provider_idempotency_key` -> safe to re-dispatch with identical `idempotency_key`. | If `reconcile()` probe confirms receipt by `idempotency_key` -> transition `OUTCOME_UNKNOWN -> SUCCEEDED` with receipt (no re-dispatch). If provider enforces `idempotency_key` -> safe re-dispatch returns original result. |
+| **Retry Eligibility** | **Blocked from blind auto-retry** unless probe proves `NOT_FOUND` or provider natively enforces `idempotency_key`. | **Blocked from blind auto-retry** unless provider natively enforces `idempotency_key`. |
+| **Operator Intervention (API/CLI/Console)** | Operator inspects external target, confirms request never arrived -> resolves `confirm_failed` (or `authorize_retry_new_op` creating a new `op_id`). | Operator inspects external target (e.g., email sent/payment settled), submits `confirm_succeeded` with external receipt/rationale -> `ExternalOperation` marks `SUCCEEDED` and workflow **continues without re-dispatching**. |
+| **Audit Evidence & Progress** | `AuditEvent` records `OUTCOME_UNKNOWN`, probe outputs, `reconciled_by_actor_id`, rationale, and resolution. Workflow resumes or fails cleanly per operator decision. | Same immutable `AuditEvent`; `WorkflowRun` transitions `REQUIRES_RECONCILIATION -> RUNNING` cleanly without duplicate email/charge. |
+
+### 4.6 Transactional Queue and Outbox Guarantees (`CON-ADR-006`)
+
+Conductor separates four distinct responsibilities in the async messaging pipeline:
+1. **`TaskQueue` (`tasks` / `task_queue` leased table):** Stores runnable workflow/agent tasks claimed atomically via `FOR UPDATE SKIP LOCKED` with `fence_token` and `lease_expires_at`.
+2. **`OutboxEvent` Table:** Stores domain & telemetry events (`ExecutionEvent`, SSE notifications, external index deletes) written in the **same ACID transaction** as state/checkpoint commits—eliminating dual-write failures.
+3. **`OutboxDispatcher` Relay:** Background dispatcher reads `OutboxEvent WHERE published_at IS NULL`, pushes notifications to SSE listeners / optional external brokers, and marks `published_at`. Dispatcher crashes leave unpublished rows intact for deterministic catch-up.
+4. **Optional External Broker (`Redis Streams` / `NATS`, V1+/V2):** Drop-in `TaskQueue` / `EventBus` scale adapter when throughput exceeds DB polling/NOTIFY limits (~500+ task transitions/sec).
+
+- **Delivery, Deduplication, ACK & DLQ:** Queue delivery is **at-least-once**; consumers deduplicate via `(task_id, attempt_no)`, `fence_token`, and `(run_id, seq_no)`. Task completion `ACK` commits atomically with the step checkpoint. Poison messages exceeding `max_delivery_attempts` transition to `DEAD_LETTER` (`FAILED` + `SYSTEM_INTERNAL_ERROR`). Workers enforce `max_in_flight_per_worker`, and API `POST /runs` enforces workspace concurrency limits (`429 Too Many Requests` + `Retry-After`).
+- **DB-Backed Queue Appropriateness:** Confirmed appropriate for MVP/V1 LLM-bound workloads (1–30s external API latency) where ACID checkpoint+enqueue atomicity outweighs microsecond broker speed.
+
+### 4.7 Cancellation, Compensation & Parallel Execution Semantics
+
+- **Cooperative vs. Hard Cancellation:** `cancel_requested_at` propagates via `CancellationToken`; Tier 2 subprocesses receive `SIGTERM -> 5s -> SIGKILL`; Tier 3 containers receive `stop -> kill`; HTTP LLM streams close sockets.
+- **Non-Cancellable External Operations & Races:** Once `ExternalOperation` is `DISPATCHED`, cancellation **cannot undo** remote effects. Concurrent `cancel` moves `WorkflowRun` to `CANCELLING` until in-flight operations settle (`SUCCEEDED`, `FAILED`, or `REQUIRES_RECONCILIATION`). **Cancellation never implies reversal of completed external operations.**
+- **Parallel Barrier Joins:** `wait_all`, `fail_fast` (cancels siblings and waits for settle), and `allow_partial` / `quorum(k)` (with `branch_timeout_seconds`).
+- **Compensation Contracts:** Steps may declare `CompensatingAction(compensate_tool_id, arg_mapping, risk_tier)`. Compensation runs only on explicit policy/operator trigger, executes in reverse topological order **only** for `SUCCEEDED` operations, passes `COMP-06` Policy & HITL approval if `high`/`critical`, and tracks each step via `CompensationExecution` (`SUCCEEDED | COMPENSATION_FAILED | REQUIRES_RECONCILIATION`). On `COMPENSATION_FAILED`, the run transitions terminally to `COMPENSATION_FAILED` with full `AuditEvent` diagnostics (never silently ignored).
+
+### 4.8 Hardened Replay Semantics & Override Governance (`PDEC-004`, `ARCH-INV-006`–`ARCH-INV-008`)
+
+1. **`INV-REPLAY-01` (Cached Replay Purity):** `cached_replay` runs as a read-only virtual inspection session reconstructing state from `Checkpoint`, `UsageCostRecord`, `MemoryReadSnapshot`, and `ExternalOperation` receipts. It **must never** invoke external LLMs/tools or mutate the original run.
+2. **`INV-REPLAY-02` (No Historical Approval Reuse):** Historical `ApprovalRequest` grants apply **only** to their original `(run_id, op_id, nonce)` and never authorize new executions.
+3. **`INV-REPLAY-03` (Forked Live Replay & Re-Authorization):** `live_replay_from_checkpoint` creates a **new forked `WorkflowRun`** (`parent_run_id`, `forked_from_checkpoint_seq`, initial state `PENDING`) rather than reopening completed runs. Any consequential side-effecting step (`local_write`, `external_write`, `destructive`, `financial`) generates a fresh `ApprovalRequest`.
+4. **`INV-REPLAY-04` (Uncertain Side-Effect Guard):** Runs with unresolved `REQUIRES_RECONCILIATION` / `OUTCOME_UNKNOWN` operations cannot be live-replayed until reconciled.
+5. **Elimination of Vague Operator Waiver:** Ad-hoc runtime "waivers" are prohibited. Any replay exception requires a pre-registered, time-bounded `ReplayPolicyOverride` scoped strictly to `(workspace_id, workflow_id, tool_id)` where `tool.idempotent == true` AND `tool.side_effect_class != 'destructive'` (and per `ARCH-Q-008`, disabled or strictly single-operator audited in V1; dual-admin authorized in V2).
+
+### 4.9 Workflow Versioning & Compatibility (`FR-063`–`FR-065`)
 - Every published workflow gets an immutable `version_id` (`semver` + `content_sha256`).
 - In-flight and paused runs remain pinned to their launch `version_id`.
 - Breaking schema changes in tool contracts or checkpoint formats increment `checkpoint_schema_version`; incompatible paused runs surface `MIGRATION_REQUIRED` rather than failing silently.
@@ -320,10 +485,27 @@ flowchart TD
 - **Routing & Fallback Rules (`FR-054`):** Ordered fallback chains evaluate health/circuit-breaker status and per-provider rate-limit token buckets. **Hard privacy invariant:** A model tagged `local_only` or `no_external_egress` (`SEC-007`) can **never** fall back to an external cloud provider.
 - **Structured Outputs & Tool Calling Normalization:** When a model lacks native JSON-schema enforcement, `COMP-09` applies schema-guided prompting + deterministic parser validation + bounded repair retries (`FR-047`).
 
-### 5.3 Token Accounting & Cost Attribution (`FR-056`–`FR-059`)
-- Every LLM call emits a `UsageRecord` (`prompt_tokens`, `completion_tokens`, `cached_tokens`, `reasoning_tokens`, `estimated_cost_usd`, `pricing_version`, `is_estimated`).
-- If a streamed response aborts mid-flight without vendor usage metadata, token counts are estimated using tokenizer heuristics and flagged `is_estimated=true`.
-- Budget enforcement uses pre-flight remaining-budget checks + atomic reservation/deduction in `COMP-10` so parallel branches cannot overspend `max_cost_usd` (`FR-058`).
+### 5.3 Token Accounting & Uncertain-Outcome Budget Control (`FR-056`–`FR-059`, `ARCH-INV-009`)
+
+**Critical Principle:** An LLM request is **not** assumed free to retry merely because the prompt is stateless—a provider may process and bill a request before a worker crashes and loses the response.
+
+#### 1. `LLMReservation` Lifecycle & States
+`RESERVED (BEFORE_SEND) -> IN_FLIGHT -> (SETTLED | UNCERTAIN_IN_FLIGHT)`  
+`RESERVED (BEFORE_SEND) -> RELEASED_UNUSED` *(pre-send crash / local validation / connection-refused)*  
+`UNCERTAIN_IN_FLIGHT -> (RECONCILED | CONSERVATIVE_CHARGED)`
+
+#### 2. Crash & Double-Billing Prevention Protocol
+1. **Pre-Send Reservation (`RESERVED`):** Before contacting the provider, `COMP-09`/`COMP-10` commits an `LLMReservation` (`llm_call_id`, `client_request_id`, `fence_token`, `estimated_cost_usd` = input token cost + conservative output estimate, `dispatch_phase='BEFORE_SEND'`) using atomic check:
+   `(confirmed_spent_usd + conservative_uncertain_usd + active_reserved_usd + est_cost) <= max_cost_usd` (and identically for `max_tokens` and `Task` sub-budgets).
+2. **In-Flight Transition (`IN_FLIGHT`):** Immediately before writing the HTTP request onto the wire, `COMP-09` marks `dispatch_phase = 'IN_FLIGHT'` (`WHERE fence_token = :ft`).
+3. **Confirmed Unused vs. Uncertain In-Flight on Lease Expiry:**
+   - *Case A (`BEFORE_SEND` or confirmed pre-billing failure):* Worker crashed before sending. Recovery transitions `RESERVED -> RELEASED_UNUSED`, safely returning `100%` of the reservation.
+   - *Case B (`IN_FLIGHT` + worker crash/timeout):* The provider may have billed the request! Recovery transitions `RESERVED -> UNCERTAIN_IN_FLIGHT` and **never releases it back to `$0` unconditionally**:
+     - If the provider offers a request-level usage lookup API by `client_request_id` / `provider_request_id`, a reconciliation probe settles actual usage (`UNCERTAIN_IN_FLIGHT -> RECONCILED`).
+     - Otherwise, Conductor converts the reservation into `CONSERVATIVE_CHARGED` (retaining `input_cost + conservative_output_cost`, tagged `is_estimated=true, uncertainty_reason='worker_crash_in_flight'`) inside `conservative_uncertain_usd`.
+4. **Retry Eligibility & Budget Invariant (`ARCH-INV-009`):** A retry after an `IN_FLIGHT` crash is permitted **only** if `(confirmed_spent_usd + conservative_uncertain_usd + active_reserved_usd + retry_est) <= max_cost_usd`. Concurrent parallel calls serialize on the same atomic invariant, guaranteeing both original and retry cannot exceed the hard budget ceiling.
+5. **Missing Usage & Late Billing Adjustments:** Stream disconnects lacking vendor `usage` fall back to tokenizer estimation (`is_estimated=true, usage_source='tokenizer_fallback'`). Every `UsageCostRecord` stores `provider_request_id`; late provider billing/reconciliation data appends immutable `UsageCostAdjustment` rows without mutating prior ledger records.
+6. **Exhausted-Budget Behavior:** Configurable per workflow: `halt_failed` (default `BUDGET_EXCEEDED`) or `pause_for_budget_extension` (enters `PAUSED`, allowing explicit operator top-up and resume).
 
 ---
 
@@ -354,9 +536,22 @@ flowchart LR
 ### 6.2 Governance, Retrieval, Provenance & Replay Rules (`PDEC-004`)
 1. **No Automatic Promotion of Raw Agent Output:** By default, agent outputs do **not** enter LTM. Promotion requires a configured `MemoryWritePolicy`: `manual_only`, `post_verification` (passed critic/deterministic check), or `approval_gated` (`FR-028`).
 2. **Provenance & Trust Tiering:** Every LTM record stores `memory_id`, `scope_type`, `scope_id`, `source_run_id`, `source_task_id`, `source_agent_id`, `trust_tier` (`system_verified`, `human_authored`, `agent_verified`, `untrusted_external`), `version`, `created_at`, and `expires_at` (`FR-026`).
-3. **Hybrid Retrieval & Ranking (`FR-027`):** Queries apply **mandatory hard metadata filters first** (`workspace_id`, `project_id`, allowed `trust_tier`), followed by hybrid keyword + semantic similarity ranking and strict `max_retrieval_tokens` truncation.
-4. **User Control & Deletion (`SEC-009`):** Users can list, inspect provenance, supersede (soft-version), or hard-delete any LTM entry via SDK, API, or Console.
-5. **Replay Interaction:** During `cached_replay`, memory reads return the exact `memory_ids` and snapshots recorded in the original step trace so memory mutations made later do not silently alter historical replay (`PDEC-004`).
+3. **Hybrid Retrieval & Ranking (`FR-027`):** Queries apply **mandatory hard metadata filters first** (`workspace_id`, `project_id`, allowed `trust_tier`, `deleted_at IS NULL`), followed by hybrid keyword + semantic similarity ranking and strict `max_retrieval_tokens` truncation.
+4. **User Control & Durable Multi-Surface Deletion Workflow (`SEC-009`, `PDEC-004`):**
+   **Critical Invariant:** Deletion across all seven surfaces **is NOT atomic in a single database transaction** (because external indexes, distributed caches, object/artifact stores, and immutable backups cross independent failure domains). Instead, Conductor guarantees **immediate logical read blocking** followed by a durable, resumable **`MemoryDeletionJob`** (`REQUESTED -> PRIMARY_TOMBSTONED -> INDEXES_PURGED -> CACHES_INVALIDATED -> SNAPSHOTS_REDACTED -> ARTIFACTS_GC_QUEUED -> COMPLETED_PENDING_BACKUP_EXPIRY` | `PARTIAL_FAILURE_RETRYING` | `FAILED_REQUIRES_INTERVENTION`):
+   - *Immediate Logical Deletion (Synchronous ACID):* Deleting a `MemoryRecord` atomically sets `deleted_at = NOW()` (hiding the record from every query/retrieval path immediately), deletes in-DB `pgvector` embeddings & FTS index rows in the same DB transaction when co-located, bumps `workspace.memory_epoch`, and commits a `MemoryDeletionJob` + `OutboxEvent` + `AuditEvent`.
+   - *Per-Surface Status & Async Propagation (`MemoryDeletionJob`):* Tracks independent status (`PENDING | SUCCEEDED | RETRYING | FAILED | PENDING_EXPIRY`) and retry counts across all 7 surfaces:
+     1. `primary`: Physical row purge after tombstoning/grace window.
+     2. `embeddings`: In-DB deletion (`pgvector`) or async `OutboxDelete` for external vector stores.
+     3. `indexes`: Lexical FTS & external ANN index removal.
+     4. `caches`: In-process & distributed cache invalidation via `memory_epoch` bump + explicit key eviction.
+     5. `replay_snapshots`: Under `purge_mode=soft_delete`, retains snapshot digests for audit; under `purge_mode=erasure`, overwrites historical `MemoryReadSnapshot` payloads with `[REDACTED_BY_USER_ERASURE]` and marks affected runs `REPLAY_UNAVAILABLE_REDACTED`.
+     6. `artifacts`: Enqueues unreferenced memory-linked blobs in `ArtifactStore` for asynchronous garbage collection.
+     7. `backups`: Immutable point-in-time DB backups cannot be rewritten retroactively; job records `backup_expiry_at` matching the configured backup retention TTL and enters verifiable completion state `COMPLETED_PENDING_BACKUP_EXPIRY`.
+   - *Observability & Failure Handling:* Failed external surface steps retry with exponential backoff (`PARTIAL_FAILURE_RETRYING`); exceeding `max_attempts` alerts operators (`FAILED_REQUIRES_INTERVENTION`) without ever unblocking reads of the tombstoned record.
+5. **SQLite vs. PostgreSQL Memory & Concurrency Parity:**
+   - **Strict Profile Boundary:** SQLite (WAL mode) is supported **only** for single-process `LocalRunner` development and unit tests. Multi-worker V1 servers **must** use PostgreSQL.
+   - **Known Parity Gaps:** SQLite lacks `FOR UPDATE SKIP LOCKED`, `LISTEN/NOTIFY`, and `pgvector` HNSW indexes (local SQLite falls back to FTS5 + in-process cosine similarity over workspace-filtered active records, capped to local dev dataset sizes).
 
 ---
 
@@ -421,13 +616,25 @@ sequenceDiagram
     end
 ```
 
-### 8.1 Governance Mechanics
+### 8.1 Governance Mechanics & Cryptographic Approval Binding (`SEC-005`, `CON-ADR-010`)
 - **Internal vs. Consequential External Actions:**
   - *Internal / Reversible (`ALLOW` under Level 2):* LLM reasoning, memory reads, read-only repo/data queries, isolated workspace temp drafts.
   - *Consequential / External (`REQUIRE_APPROVAL` by default):* Outbound emails/messages, PR pushes, ticket/CRM writes, financial transactions, production config/infra mutations, destructive deletes, LTM authoritative writes (when policy-gated).
 - **Approval States:** `PENDING -> (APPROVED | APPROVED_EDITED | REJECTED | EXPIRED | CANCELLED)`. Single-use enforcement prevents replay of old approvals (`SEC-005`).
-- **Modification Validation:** When a human uses `approve_with_edits`, edited parameters are re-validated against the tool's `input_json_schema` and static deny rules (preventing accidental invalid payloads), re-hashed, and audited with both original and edited hashes (`FR-039`, `FR-041`).
-- **Emergency Cancellation & Live Intervention (`FR-040`):** `POST /v1/runs/{id}/cancel` sets an authoritative cancellation flag in `COMP-10`, emits a `CancelRequested` control signal, aborts pending queue claims, cooperatively cancels active async/sandbox tasks, and blocks any pending approvals from executing.
+- **9-Field Cryptographic Binding (RFC 8785 JCS + SHA-256):**
+  Every `ApprovalRequest` constructs a canonical JSON object per **RFC 8785 (JSON Canonicalization Scheme — JCS)** containing:
+  1. `workspace_id`
+  2. `run_id`
+  3. `task_id`
+  4. `tool_id` and `tool_version`
+  5. `canonical_arguments` (sorted keys, normalized numbers/strings per JCS)
+  6. `policy_version`
+  7. `expires_at` (ISO-8601 UTC)
+  8. `nonce` (128-bit CSPRNG hex token unique per request)
+  9. `operation_id` (`op_id`)
+  The UTF-8 bytes of this JCS document are hashed via **SHA-256** (`64`-char lowercase hex -> `payload_sha256`). Decision submission must supply matching `expected_payload_sha256` and executes an atomic `UPDATE ... WHERE approval_id = :id AND status = 'PENDING' AND expires_at > NOW()`.
+- **Modification Validation (`approve_with_edits`):** When a human submits `approve_with_edits`, edited parameters are re-validated against the tool's `input_json_schema` and static deny rules. Conductor then constructs a **new** canonical JCS payload with a **new** `nonce` and `edited_payload_sha256`, atomically updates the `ExternalOperation` (`canonical_args`, `payload_sha256`, `idempotency_key` recomputed for the edited arguments, `approval_id`), and records both original and edited hashes in `AuditEvent` (`FR-039`, `FR-041`). The runtime executes **only** the newly authorized edited payload.
+- **Emergency Cancellation & Live Intervention (`FR-040`):** `POST /v1/runs/{id}/cancel` sets `cancel_requested_at` in `COMP-10`, revokes any `PENDING` `ApprovalRequest`s (`status='CANCELLED'`), emits `CancelRequested`, and drives §4.7 teardown.
 - **Permission Escalation:** Agents cannot self-escalate autonomy tiers or request permanent policy relaxation; only an authorized human operator can grant a one-off `ApprovalRequest` or explicitly configure a Level 3 allowlist policy.
 
 ---
@@ -440,9 +647,11 @@ sequenceDiagram
 erDiagram
     USER ||--o{ WORKSPACE_MEMBER : "belongs to"
     WORKSPACE ||--o{ WORKSPACE_MEMBER : "has"
+    WORKSPACE ||--o{ API_KEY : "issues"
     WORKSPACE ||--o{ PROJECT : "contains"
     WORKSPACE ||--o{ MODEL_PROVIDER_CONFIG : "configures"
     WORKSPACE ||--o{ MEMORY_RECORD : "scopes"
+    WORKSPACE ||--o{ MEMORY_DELETION_JOB : "tracks"
     WORKSPACE ||--o{ AUDIT_EVENT : "records"
 
     PROJECT ||--o{ AGENT_DEFINITION : "owns"
@@ -457,13 +666,17 @@ erDiagram
     WORKFLOW_RUN ||--o{ AGENT_INSTANCE : "spawns"
     WORKFLOW_RUN ||--o{ CHECKPOINT : "saves"
     WORKFLOW_RUN ||--o{ EXECUTION_EVENT : "emits"
+    WORKFLOW_RUN ||--o{ OUTBOX_EVENT : "queues"
     WORKFLOW_RUN ||--o{ APPROVAL_REQUEST : "pauses for"
+    WORKFLOW_RUN ||--o{ LLM_RESERVATION : "reserves"
     WORKFLOW_RUN ||--o{ USAGE_COST_RECORD : "accrues"
 
     TASK ||--o{ TASK : "decomposes into"
     TASK ||--o{ AGENT_MESSAGE : "exchanges"
+    TASK ||--o{ EXTERNAL_OPERATION : "dispatches"
     AGENT_DEFINITION ||--o{ AGENT_INSTANCE : "instantiates"
     TOOL ||--o{ TOOL_PERMISSION : "governed by"
+    APPROVAL_REQUEST ||--o| EXTERNAL_OPERATION : "authorizes"
 ```
 
 ### 9.2 Entity Ownership, Lifecycle, Retention & Isolation Matrix
@@ -477,10 +690,15 @@ erDiagram
 | **AgentInstance** | `WorkflowRun` | Ephemeral lifecycle per run/task (`CREATED` -> terminal). | Retained with run trace until run retention TTL expires. |
 | **Workflow** | `Project` | Catalog entity (Active -> Archived). | Scoped by `project_id` / `workspace_id`. |
 | **WorkflowVersion** | `Workflow` | **Immutable** once published (`semver` + `content_sha256`). | Retained as long as any referenced `WorkflowRun` or audit record exists (`FR-064`). |
-| **WorkflowRun** | `Project` / `WorkflowVersion` | State machine (`PENDING` -> terminal). | Configurable run retention TTL; purges checkpoints/artifacts on delete (`SEC-009`). |
-| **Task** | `WorkflowRun` (self-parented DAG) | `PENDING -> RUNNING -> (WAITING_APPROVAL | COMPLETED | FAILED | CANCELLED)`. | Inherits run retention and `workspace_id`. |
-| **Checkpoint** | `WorkflowRun` | Append-only per step boundary; references large blobs in Artifact Store. | Retained for resume/replay; subject to run TTL & size pruning policies. |
-| **ExecutionEvent** | `WorkflowRun` | **Append-only** ordered sequence (`seq_no` per run) for SSE & replay. | Immutable operational log; configurable archival/TTL. |
+| **WorkflowRun** | `Project` / `WorkflowVersion` | State machine (§4.1.1: `PENDING` -> terminal `COMPLETED`/`FAILED`/`CANCELLED`/`COMPENSATION_FAILED`). | Configurable run retention TTL; purges checkpoints/artifacts on delete (`SEC-009`). |
+| **Task** | `WorkflowRun` (self-parented DAG) | State machine (§4.1.1: `PENDING -> READY -> RUNNING -> ... -> COMPLETED`/`FAILED`/`CANCELLED`). | Holds `fence_token`, `lease_expires_at`, sub-budget; inherits `workspace_id`. |
+| **ExternalOperation** | `Task` / `WorkflowRun` | State machine (§4.1.1: `PREPARED -> APPROVED -> DISPATCHED -> ...`). | Stores `idempotency_key`, `fence_token`, `approval_id`; retained per audit policy (`CON-ADR-015`). |
+| **LLMReservation** | `WorkflowRun` / `Task` | `RESERVED (BEFORE_SEND) -> IN_FLIGHT -> (SETTLED | UNCERTAIN_IN_FLIGHT -> RECONCILED | CONSERVATIVE_CHARGED)` or `RELEASED_UNUSED`. | Tracks `client_request_id`, `fence_token`, `estimated_cost_usd` (§5.3). |
+| **MemoryDeletionJob** | `Workspace` | Durable 7-surface deletion job (§6.2) ending in `COMPLETED_PENDING_BACKUP_EXPIRY`. | Tracks per-surface status, retries, `backup_expiry_at`; audited. |
+| **OutboxEvent** | `WorkflowRun` | Pending -> Published (`published_at`). | Transactional dispatch queue purged after configurable acknowledgement window (`CON-ADR-006`). |
+| **APIKey** | `Workspace` / `User` | Active -> Rotated (`expires_at`) -> Revoked (`revoked_at`). | Prefix-indexed + salted hash only; scopes & last-used audited (`SEC-006`). |
+| **Checkpoint** | `WorkflowRun` | Append-only per step boundary (`UNIQUE(run_id, step_seq)`); references large blobs in Artifact Store. | Retained for resume/replay; subject to run TTL & size pruning policies. |
+| **ExecutionEvent** | `WorkflowRun` | **Append-only** ordered sequence (`seq_no` per run) for SSE & operational timeline. | Operational event stream; separate shorter/medium retention tier from immutable `AuditEvent` (§9.3). |
 | **AgentMessage** | `WorkflowRun` / `Task` | Append-only typed envelope with `trust_tier`. | Scoped to run; redacted per telemetry policy (`FR-062`). |
 | **MemoryRecord** | `Workspace` / `Project` / `Agent` / `Workflow` | Versioned (`active` / `superseded` / `deleted`), provenance-tagged, optional `expires_at`. | Hard namespace filter enforced on every read; user-deletable (`PDEC-004`, `SEC-009`). |
 | **Tool** | `Project` / `Global Builtin` | Versioned contract (`input_schema`, `risk_tier`, `side_effect_class`). | Read-only contract metadata; handler code lives in runtime registry. |
@@ -488,7 +706,16 @@ erDiagram
 | **ApprovalRequest** | `WorkflowRun` / `Task` | `PENDING -> (APPROVED | APPROVED_EDITED | REJECTED | EXPIRED | CANCELLED)`. | Single-use; binds `payload_sha256`; preserved for audit (`SEC-005`). |
 | **ModelProviderConfig** | `Workspace` | Provider endpoint, capability metadata, `residency_zone`, **secret reference** (no plaintext key). | Workspace-isolated; pricing version tracked. |
 | **UsageCostRecord** | `WorkflowRun` / `Task` | Append-only ledger per LLM/priced tool call. | Retained for cost attribution & billing/budget audits (`FR-056`–`FR-059`). |
-| **AuditEvent** | `Workspace` | **Immutable append-only** security & governance log (approvals, policy denials, memory deletes, cancellations). | Longest retention tier; tamper-evident checksums recommended for V2. |
+| **AuditEvent** | `Workspace` | **Immutable append-only** security & governance log (approvals, policy denials, memory deletes, key rotations, cancellations). | Longest compliance retention tier (§9.3); tamper-evident checksums recommended for V2. |
+
+### 9.3 Event, Trace, Cost & Audit Retention Separation
+
+| Data Class | Purpose | Default Retention Profile *(Configurable)* | Payload Handling |
+| :--- | :--- | :--- | :--- |
+| **Verbose Trace Payloads** (prompts, raw tool outputs) | Step-level debugging (`COMP-11`) | Short-medium (e.g., 14–30 days; offloaded to `ArtifactStore` above threshold) | Redacted (`redacted_full`) or metadata-only (`FR-062`). |
+| **Operational `ExecutionEvent` Log** | Run state timeline, SSE cursor replay, failure diagnostics | Medium (e.g., 30–90 days, aligned with `WorkflowRun` retention) | Compact JSON metadata; no large raw blobs. |
+| **Financial `UsageCostRecord` Ledger** | Token accounting, spend attribution, budget audit | Long (e.g., 365+ days) | Numeric/model metadata only; zero PII. |
+| **Security `AuditEvent` & `ApprovalRequest` Log** | Compliance, approval provenance, key lifecycle, policy denials | Longest (e.g., 365+ days / compliance archive) | Redacted arg hashes (`payload_sha256`), actor IDs, immutable. |
 
 ---
 
@@ -522,7 +749,13 @@ erDiagram
 | Stream Live Events | `GET /v1/runs/{run_id}/events` (`text/event-stream`) | SSE stream with `Last-Event-ID` cursor replay from `ExecutionEvent` log. |
 | Run Control | `POST /v1/runs/{run_id}/pause`, `/resume`, `/cancel`, `/replay` | Operator intervention (`FR-040`, `FR-049`). |
 | Approval Management | `GET /v1/approvals?status=PENDING`, `POST /v1/approvals/{id}/decision` | Lists pending HITL gates; submits `approve`, `approve_with_edits`, `reject`, or `cancel`. |
-| Memory Governance | `GET /v1/memory`, `DELETE /v1/memory/{memory_id}` | Inspect provenance-tagged memory & enforce user deletion (`PDEC-004`). |
+| **Reconciliation (V1 API/CLI First)** | `GET /v1/reconciliations?status=REQUIRES_RECONCILIATION`, `GET /v1/reconciliations/{op_id}`, `POST /v1/reconciliations/{op_id}/resolve` | Lists & inspects redacted uncertain `ExternalOperation`s (`idempotency_key`, `dispatched_at`, probe result); submits verified outcome (`succeeded`, `failed`, `authorize_retry_new_op`) with `Idempotency-Key`, `reconciliations:decide` scope, and optimistic `expected_op_status` guard. Console (`COMP-03`) is solely a presentation client over these endpoints. |
+| Memory Governance | `GET /v1/memory`, `DELETE /v1/memory/{memory_id}`, `GET /v1/memory/deletions/{job_id}` | Inspect provenance-tagged memory, initiate 7-surface deletion (`MemoryDeletionJob`), and verify completion status (`PDEC-004`). |
+
+**Minimum V1 CLI Reconciliation Parity (`COMP-02`):**
+- `conductor reconcile list [--workspace <id>]`
+- `conductor reconcile inspect <op_id>` (displays redacted payload, `idempotency_key`, `dispatched_at`, `fence_token`, and `reconcile()` probe details)
+- `conductor reconcile resolve <op_id> --outcome succeeded|failed|retry-new-op --rationale "..." [--receipt-ref "..."]` (enforces `expected_op_status=REQUIRES_RECONCILIATION`, records `actor_id`, emits `AuditEvent`, and resumes or compensates the workflow without re-dispatching confirmed-succeeded operations).
 
 ### 10.3 Representative API Payloads (Specification Examples)
 
@@ -549,13 +782,25 @@ Response (`202 Accepted`):
 }
 ```
 
-**Submit Approval Decision (`POST /v1/approvals/apr_01JFK9Z9/decision`):**
+**Submit Approval Decision (`POST /v1/approvals/apr_01JFK9Z9/decision`):**  
+*(Example `expected_payload_sha256` below is a full 64-hex-character SHA-256 digest of the RFC 8785 JCS canonical 9-field approval envelope.)*
 ```json
 {
   "decision": "approve_with_edits",
-  "expected_payload_sha256": "e3b0c44298fc1c149afbf4c8996fb924",
+  "expected_payload_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "edited_arguments": { "recipient": "customer@example.com", "body": "Updated approved message." },
   "rationale": "Clarified SLA timeline before sending."
+}
+```
+
+**Resolve Reconciliation (`POST /v1/reconciliations/op_01JFK9M4/resolve`):**
+```json
+{
+  "expected_op_status": "REQUIRES_RECONCILIATION",
+  "outcome": "succeeded",
+  "external_receipt_ref": "msg_smtp_998124",
+  "rationale": "Confirmed via mail provider log that message was delivered before worker crash.",
+  "next_action": "continue_workflow"
 }
 ```
 
@@ -593,14 +838,24 @@ All errors normalize into explicit classes driving retry, alerting, and KPI repo
 
 ## 12. Domain K — Security and Multi-Tenancy
 
-1. **Tenant & Workspace Isolation (`CON-ADR-014`):** All primary entities carry `workspace_id`. In V1 (single-operator/single-team self-hosted), `workspace_id` scopes queries and memory namespaces logically. In V2, every API endpoint enforces authenticated workspace membership + RBAC (`Admin`, `Author`, `Approver`, `Viewer`) and separation of duties (authors cannot self-approve critical gates if configured).
-2. **Secrets Management (`SEC-001`):** Workflows store only logical `secret_ref` names (e.g., `env:OPENAI_API_KEY` or `vault:crm/token`). Secret resolution occurs solely inside `COMP-12` at adapter invocation time.
-3. **Prompt Injection & Untrusted Outputs (`SEC-003`):**
+1. **Tenant & Default Workspace Isolation (`CON-ADR-014`):**
+   - Even in V1 single-operator mode, the `default` workspace is strictly isolated from system-internal/bootstrap administrative scopes, and **every** `COMP-10` repository query requires an explicit `workspace_id` parameter (preventing ambient/unscoped queries).
+   - In V2, every API endpoint enforces authenticated workspace membership + RBAC (`Admin`, `Author`, `Approver`, `Viewer`).
+2. **V1 API Key Generation, Hashing, Scopes, Revocation & Rotation (`SEC-006`):**
+   - *Format:* `cnd_live_<8-char-key_id>_<43-char-base64url-256bit-secret>` (displayed **once** at creation).
+   - *Storage:* Keys are hashed using **HMAC-SHA256** keyed with a server pepper (or Argon2id for user-chosen secrets) indexed by `key_id` and verified with constant-time comparison; plaintext keys are never stored or logged.
+   - *Least-Privilege Scopes:* `runs:read`, `runs:write`, `approvals:decide`, `memory:manage`, `workflows:write`, `admin:keys`.
+   - *Rotation & Revocation:* Rotation supports overlapping validity (`new_key` active immediately, `old_key` assigned a bounded `expires_at` grace window). Emergency revocation sets `revoked_at = NOW()`, rejecting subsequent requests immediately and emitting an `AuditEvent`.
+3. **Approval Actor Identity & Separation of Duties:**
+   - Every `WorkflowRun` records `created_by_actor_id` and every `ApprovalRequest` records `decided_by_actor_id`.
+   - In V1 single-operator mode, self-approval is permitted **only** when `workspace.allow_self_approval=true` and is explicitly flagged `self_approved=true` in `AuditEvent`. In V2 multi-user workspaces, `critical` and `financial` policies enforce `decided_by_actor_id != created_by_actor_id` (separation of duties).
+4. **Secrets Management (`SEC-001`):** Workflows store only logical `secret_ref` names (e.g., `env:OPENAI_API_KEY` or `vault:crm/token`). Secret resolution occurs solely inside `COMP-12` at adapter invocation time.
+5. **Prompt Injection & Untrusted Outputs (`SEC-003`):**
    - Tool outputs and retrieved external text enter LLM prompts wrapped in untrusted data delimiters (`trust_tier=untrusted_external`).
    - System instructions and tool schemas occupy privileged message roles.
    - Policy Gateway enforcement is **100% deterministic code outside the LLM**, so injected text cannot disable policies, alter `autonomy_level`, or forge approval records.
-4. **Abuse & Denial-of-Wallet Prevention:** Strict API rate limits, max concurrent runs per workspace, mandatory `max_tokens`/`max_cost_usd`/`max_steps`/`max_depth` defaults, and tool output truncation caps.
-5. **Sensitive Memory Handling (`SEC-008`, `SEC-009`):** PII/secret filters scan memory candidates prior to persistence; data tagged `restricted` prevents routing to external cloud LLMs (`SEC-007`).
+6. **Abuse & Denial-of-Wallet Prevention:** Strict API rate limits, max concurrent runs per workspace, mandatory `max_tokens`/`max_cost_usd`/`max_steps`/`max_depth` defaults, atomic pre-flight budget reservations (§5.3), and tool output truncation caps.
+7. **Sensitive Memory Handling (`SEC-008`, `SEC-009`):** PII/secret filters scan memory candidates prior to persistence; data tagged `restricted` prevents routing to external cloud LLMs (`SEC-007`).
 
 ---
 
@@ -648,27 +903,31 @@ flowchart TB
 
 All technology recommendations below are **Proposed** for Project Owner and Tech Lead review. Where licenses are noted, Apache-2.0 compatibility (`PDEC-005`) is prioritized.
 
-### 14.1 Critical Evaluation: Custom Orchestration Runtime vs. Existing Workflow Engine (`CON-ADR-003`)
+### 14.1 Critical Evaluation: Workflow Runtime Strategy (`CON-ADR-003` v1.2)
 
-| Dimension | Option A: Custom Conductor Engine on Durable DB + Queue *(Recommended Proposal)* | Option B: Temporal (Self-Hosted Server + Python SDK) | Option C: LangGraph (as Core Runtime) | Option D: Celery / Prefect Task Queue Alone |
+Per architecture review (`CON-ARCH-002` & `TASK 003B`), four runtime options were evaluated against **5 Mandatory Pass/Fail Gates** (including `GATE-1`: Apache-2.0 License Compatibility — Temporal and LangGraph OSS are both MIT-licensed, so licensing eliminates neither) and a 15-criterion comparison + weighted hypothesis matrix (`CON-ADR-003` v1.2):
+
+| Dimension | Opt 1: Custom Conductor Engine | Opt 2: Temporal Pure | Opt 3: LangGraph (Durable) | Opt 4: Hybrid (Temporal Kernel + Conductor Plane) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Operational Complexity** | **Low-Medium:** Standard Python + relational DB (+ optional queue); zero extra cluster services in local MVP. | **High:** Requires running Temporal Server, DB, Elasticsearch/visibility, and learning Temporal determinism rules. | **Low:** Python library, easy local start. | **Medium:** Celery lacks native state-machine/HITL DAGs; Prefect adds heavy server concepts tailored to ETL. |
-| **Agentic & HITL Fit** | **Very High:** First-class support for dynamic planner DAGs, scoped shared context, policy-gated tool suspension, payload-hash approvals, and budget caps. | **High for durability**, but deterministic replay constraints clash with dynamic LLM/agent edits unless heavily wrapped. | **Medium-High for graph loops**, weak on enterprise multi-worker job leasing, policy gateway, and decoupled control-plane queues. | **Low-Medium:** Built for batch functions, not conversational multi-agent context or approval-with-edits. |
-| **Lock-In & Extensibility** | **Zero vendor/framework lock-in;** full ownership of execution semantics, trace schema, and Apache-2.0 codebase. | Moderate architectural lock-in to Temporal activity/workflow replay model. | High framework lock-in to LangChain/LangGraph state & checkpoint conventions. | Moderate lock-in to Celery/Prefect primitives. |
-| **Recommendation** | **Proposed Primary Choice:** Implement Conductor's own lightweight, clean state-machine orchestration core (`COMP-04`) backed by durable DB checkpoints + transactional queue (`CON-ADR-005`, `CON-ADR-006`). | Revisit in V2+ only if extreme multi-million workflow durability outgrows DB-backed workers (abstract behind `OrchestrationDriver` boundary). | Do **not** adopt as core engine (may optionally support importing/wrapping LangGraph agents as a tool/node adapter). | Do **not** adopt as core orchestration engine. |
+| **Mandatory Gates (`GATE-1`–`5`)** | **Candidate** (passes if fencing, barriers & `ExternalOperation` pass spike) | **Superseded by Hybrid** (native replay conflicts with dynamic planner & `PDEC-004`) | **Fails native leasing/fencing, JCS, & atomic budget gates** | **Candidate** (Temporal scheduling + Conductor DB `fence_token`, `ExternalOperation`, Policy & Budget) |
+| **Fencing Authority (§4.4)** | DB `Task.fence_token` on claim (`FOR UPDATE SKIP LOCKED`) | Requires Conductor DB `fence_token` anyway | Absent in OSS checkpointer | Temporal Activity calls `acquire_fence_token()` in DB first (`WHERE fence_token = :ft` on all commits) |
+| **Local DX & Ops Complexity** | Zero extra cluster services locally; 1 DB in V1 | High: Temporal Server + DB + visibility store | Zero external deps locally; weak distributed server | High server ops (Temporal Server + Postgres); local-vs-server drift risk if `LocalRunner` bypasses Temporal |
+| **Weighted Hypothesis (`CON-ADR-003`)** | **4.24 / 5.00** | **3.81 / 5.00** | **2.91 / 5.00** | **4.15 / 5.00** |
+
+**Recommendation (`Proposed` — Pending Owner-Authorized 5-Day Technical Spike):** Runtime selection remains **unsettled pending empirical fault-injection evidence**. `CON-ADR-003` v1.2 defines 10 measurable spike exit criteria (`SPK-01`–`SPK-10`: crash recovery, duplicate external dispatch prevention, fencing-token correctness, parallel barrier correctness, concurrent budget reservation, cancellation races, approval suspension/edits, cached replay purity, Windows local DX, and operational footprint) comparing Prototype A (Custom DB+Outbox+Fencing) vs. Prototype B (Hybrid Temporal DAG-Interpreter + Conductor DB Fencing) behind `ExecutionKernel`.
 
 ### 14.2 Full Stack Technology Matrix (11 Evaluated Areas)
 
 | Area | Credible Alternatives Evaluated | Key Trade-Offs | Proposed Recommendation *(Unapproved)* | Lock-In & Migration Impact |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Backend / API Framework** | **FastAPI** vs. **Litestar** vs. **Django Ninja** | FastAPI has massive ecosystem, OpenAPI, Pydantic v2 native, SSE support; Litestar offers strong DI/performance but smaller community; Django Ninja brings ORM baggage not needed here. | **FastAPI + Pydantic v2** (MIT) | Low lock-in if domain services stay framework-agnostic (`COMP-01` thin layer). |
-| **2. Workflow Runtime** | **Custom Conductor Engine** vs. **Temporal** vs. **LangGraph** | See §14.1 above. Custom engine avoids Temporal ops tax in MVP/V1 and avoids LangGraph framework lock-in. | **Custom Conductor Engine** (`CON-ADR-003`) | Full ownership; clean interfaces allow swapping queue/store drivers later. |
-| **3. Database & Persistence** | **PostgreSQL (SQLAlchemy 2 + Alembic)** vs. **SQLite-only** vs. **MongoDB** | Relational ACID guarantees are ideal for atomic checkpoints + state transitions + cost ledgers. SQLite enables zero-infra local dev/tests (`NFR-010`) but lacks multi-worker write concurrency. | **PostgreSQL** (V1 prod) + **SQLite** (local dev/test profile via SQLAlchemy 2 abstraction) (`CON-ADR-005`) | Low lock-in via repository pattern & standard SQL; avoid vendor-specific JSON triggers where possible. |
-| **4. Vector / Semantic Retrieval** | **pgvector (inside PostgreSQL)** vs. **Qdrant** vs. **sqlite-vec / hybrid FTS** | Dedicated vector DBs (Qdrant) scale to billions of vectors but add another service to operate; `pgvector` keeps transactional metadata + vectors ACID-consistent in one DB for V1. | **Hybrid Lexical + `pgvector`** behind `MemoryBackend` protocol (SQLite FTS/in-memory fallback for local dev) (`CON-ADR-007`) | Low lock-in via `MemoryBackend` interface; easy to swap Qdrant/Milvus in V2. |
-| **5. Queue & Event Infra** | **PostgreSQL Transactional Outbox / `SKIP LOCKED` Queue** vs. **Redis Streams / ARQ** vs. **NATS / RabbitMQ** | DB-backed queue gives transactional atomicity (checkpoint + enqueue in 1 ACID commit) and zero extra infra in MVP/V1; Redis Streams adds sub-ms dispatch & pub/sub at scale. | **DB-backed Queue + Outbox** for MVP/V1, behind `TaskQueue`/`EventBus` interface; **Redis Streams** optional V1+/V2 scale adapter (`CON-ADR-006`) | Minimal lock-in because workers consume an abstract `QueueAdapter` protocol. |
+| **2. Workflow Runtime** | **Custom Conductor Engine** vs. **Temporal Pure** vs. **LangGraph** vs. **Hybrid (Temporal Kernel + Conductor Plane)** | See §14.1 and `CON-ADR-003` v1.2 gates & weighted matrix. Selection between Option 1 and Option 4 requires empirical 5-day spike (`SPK-01`–`SPK-10`). | **Custom Engine or Hybrid Kernel behind `ExecutionKernel` (Pending Owner-Authorized 5-Day Spike)** (`CON-ADR-003`) | Isolated behind `ExecutionKernel`, unified DB `fence_token`, & canonical Graph IR. |
+| **3. Database & Persistence** | **PostgreSQL (SQLAlchemy 2 + Alembic)** vs. **SQLite-only** vs. **MongoDB** | Relational ACID guarantees are ideal for atomic checkpoints + fencing + cost ledgers. SQLite enables zero-infra single-process local dev/tests (`NFR-010`) but lacks `SKIP LOCKED` & multi-worker concurrency. | **PostgreSQL** (Mandatory V1 Multi-Worker Prod) + **SQLite WAL** (Single-Process Local Dev/Test Profile Only) (`CON-ADR-005`) | Low lock-in via repository pattern; SQLite/Postgres parity enforced in CI. |
+| **4. Vector / Semantic Retrieval** | **pgvector (inside PostgreSQL)** vs. **Qdrant** vs. **sqlite-vec / hybrid FTS** | Dedicated vector DBs (Qdrant) scale to billions of vectors but add another service to operate; `pgvector` keeps transactional metadata + vectors ACID-consistent in one DB for V1. | **Hybrid Lexical + `pgvector`** behind `MemoryBackend` protocol (SQLite FTS5/in-memory cosine fallback for local dev) (`CON-ADR-007`) | Low lock-in via `MemoryBackend` interface; easy to swap Qdrant/Milvus in V2. |
+| **5. Queue & Event Infra** | **PostgreSQL Transactional Outbox / `SKIP LOCKED` Queue** vs. **Redis Streams / ARQ** vs. **NATS / RabbitMQ** | DB-backed queue gives transactional atomicity (checkpoint + outbox + enqueue in 1 ACID commit) and zero extra infra in MVP/V1 (§4.6); Redis Streams adds sub-ms dispatch & pub/sub above ~500 transitions/s. | **DB-backed Leased Queue + Transactional Outbox** for MVP/V1, behind `TaskQueue`/`EventBus` interface; **Redis Streams** optional V1+/V2 scale adapter (`CON-ADR-006`) | Minimal lock-in because workers consume an abstract `QueueAdapter` protocol. |
 | **6. Cache** | **In-Process LRU/TTL Cache** vs. **Redis** | MVP/V1 single-node needs minimal caching (pricing table, workflow defs); Redis only needed when multi-replica API/workers share ephemeral rate-limit counters. | **In-process cache (MVP)**; **Redis** optional when scaling multi-replica (`CON-ADR-006`, `CON-ADR-013`) | Negligible lock-in behind cache interface. |
 | **7. LLM Abstraction** | **Internal `LLMGateway` + LiteLLM Adapter** vs. **Pure Custom Provider SDKs** vs. **LangChain** | LiteLLM supports 100+ hosted/local providers rapidly but adds heavy transitive deps/maintenance quirks; custom thin adapters (`httpx`/official SDKs) give full control over streaming & token accounting. | **Conductor-owned `LLMGateway` Protocol** with thin first-party adapters (OpenAI-compatible, Anthropic, Gemini, Ollama) + optional LiteLLM plugin (`CON-ADR-008`) | Zero lock-in; core never imports vendor SDK types. |
-| **8. Frontend (Operational Console)** | **React + TypeScript (Vite)** vs. **Next.js** vs. **HTMX/Jinja** | React+Vite SPA builds cleanly into static assets served alongside FastAPI (no separate Node SSR server needed in V1 Compose), great for DAG/trace trees (`CON-RECON-001` has Node 24/pnpm). | **React + TypeScript + Vite** consuming `/v1` REST + SSE (`CON-ADR-011`, `CON-ADR-013`) | Clean API decoupling; UI is replaceable without touching backend. |
+| **8. Frontend (Operational Console)** | **React + TypeScript (Vite)** vs. **Next.js** vs. **HTMX/Jinja** | React+Vite SPA builds cleanly into static assets served alongside FastAPI (no separate Node SSR server needed in V1 Compose), great for DAG/trace trees (`CON-RECON-001` has Node 24/pnpm). | **React + TypeScript + Vite** consuming `/v1` REST + SSE (`PDEC-002`, `CON-ADR-011`) | Clean API decoupling; UI is replaceable without touching backend. |
 | **9. Authentication** | **API Keys + Signed Bearer Tokens (V1) -> OIDC/OAuth2 + RBAC (V2)** vs. **Full Keycloak/Auth0 in V1** | Full enterprise IdP in V1 adds heavy operational friction for single-team self-hosters; token auth with `IdentityContext` middleware transitions cleanly to OIDC in V2. | **Scoped API Keys / Local Token Auth (V1)** -> **OIDC + RBAC (V2)** (`CON-ADR-014`) | Low lock-in via `AuthProvider` middleware boundary. |
 | **10. Observability** | **OpenTelemetry SDK (OTLP) + Internal Trace Tables** vs. **Vendor SaaS (LangSmith/Langfuse-only)** | Relying solely on external SaaS violates self-hosted/privacy guarantees (`SEC-007`); OTel + internal DB trace storage ensures built-in UI works offline while supporting Grafana/Jaeger/OTLP export. | **Internal Correlated Trace Store + OpenTelemetry OTLP Export** (`CON-ADR-012`) | Zero vendor lock-in; industry-standard OTel spans. |
 | **11. Deployment** | **Local `uv` Process + Docker Compose** vs. **Kubernetes / Helm** | Kubernetes is premature operational complexity for V1 (`CON-RECON-001` shows single Windows/WSL dev host); Docker Compose delivers reproducible multi-container parity cleanly. | **Local `uv` (MVP) + Docker Compose (V1)**; stateless containers remain **K8s-ready for V2** (`CON-ADR-013`) | Low lock-in; standard OCI containers + env-based config. |
@@ -709,7 +968,7 @@ All technology recommendations below are **Proposed** for Project Owner and Tech
 | `FR-033`–`FR-036` | Deny-by-default permissions, arg constraints, secret injection | `COMP-06`, `COMP-12` | `CON-ADR-009` |
 | `FR-037`–`FR-041` | Durable HITL pause/resume, edits, interventions, audit log | `COMP-07`, `COMP-04`, `COMP-10` | `CON-ADR-010`, `CON-ADR-005` |
 | `FR-042`–`FR-045` | Atomic checkpoints, crash resume, versioned snapshots | `COMP-04`, `COMP-10` | `CON-ADR-003`, `CON-ADR-005` |
-| `FR-046`–`FR-049` | Retries/backoff, schema self-repair, idempotency, replay/DLQ | `COMP-04`, `COMP-06`, `COMP-10` | `CON-ADR-003`, `CON-ADR-006`, `CON-ADR-009` |
+| `FR-046`–`FR-049` | Retries/backoff, schema self-repair, idempotency, replay/DLQ | `COMP-04`, `COMP-06`, `COMP-10` | `CON-ADR-003`, `CON-ADR-006`, `CON-ADR-009`, `CON-ADR-015` |
 | `FR-050`–`FR-052` | Provider-agnostic LLM interface, normalized responses | `COMP-09` | `CON-ADR-008` |
 | `FR-053`–`FR-055` | Capability-based model routing, privacy-safe fallbacks | `COMP-09`, `COMP-12` | `CON-ADR-008` |
 | `FR-056`–`FR-059` | Token/cost metering, rollups, pricing catalog, hard budget caps | `COMP-09`, `COMP-10`, `COMP-04` | `CON-ADR-008`, `CON-ADR-005` |
@@ -718,8 +977,12 @@ All technology recommendations below are **Proposed** for Project Owner and Tech
 | `FR-066`–`FR-069` | Python SDK, REST API, SSE streaming, CLI | `COMP-01`, `COMP-02` | `CON-ADR-011`, `CON-ADR-002` |
 | `FR-070`–`FR-073` | Operational Web Console (runs, trace DAG, approvals; V2 builder) | `COMP-03`, `COMP-01` | `CON-ADR-011`, `CON-ADR-002` |
 | `FR-074`–`FR-076` | V1 workspace scope hooks; V2 multi-workspace isolation & RBAC | `COMP-12`, `COMP-01`, `COMP-10` | `CON-ADR-014` |
-| `SEC-001`–`SEC-010` | Secret isolation, deny-by-default, injection defense, sandboxing, approval hash, egress, redaction, deletion | `COMP-06`, `COMP-07`, `COMP-08`, `COMP-09`, `COMP-11`, `COMP-12` | `CON-ADR-004`, `CON-ADR-009`, `CON-ADR-010`, `CON-ADR-014` |
-| `NFR-001`–`NFR-010` | Reliability, durability, scale, perf, security, privacy, extensibility, obs, maintainability, DX | All (`COMP-01`–`COMP-12`) | `CON-ADR-001`–`CON-ADR-013` |
+| `SEC-001`–`SEC-010` | Secret isolation, deny-by-default, injection defense, sandboxing, approval hash, egress, redaction, deletion | `COMP-06`, `COMP-07`, `COMP-08`, `COMP-09`, `COMP-11`, `COMP-12` | `CON-ADR-004`, `CON-ADR-009`, `CON-ADR-010`, `CON-ADR-014`, `CON-ADR-015` |
+| `NFR-001`–`NFR-010` | Reliability, durability, scale, perf, security, privacy, extensibility, obs, maintainability, DX | All (`COMP-01`–`COMP-12`) | `CON-ADR-001`–`CON-ADR-015` |
 | `UX-001`–`UX-006` | SDK/CLI ergonomics, error diagnostics, HITL UX, console, Windows non-OneDrive DX | `COMP-02`, `COMP-03`, `COMP-07`, `COMP-01` | `CON-ADR-010`, `CON-ADR-011`, `CON-ADR-013` |
+| `ARCH-INV-001`–`004` | *(Proposed Architecture Constraints)* Worker lease fencing tokens, stale-worker rejection, duplicate delivery/checkpoint prevention, pause/cancel/resume precedence | `COMP-04`, `COMP-10` | `CON-ADR-003`, `CON-ADR-005`, `CON-ADR-015` |
+| `ARCH-INV-005` | *(Proposed Architecture Constraint)* `ExternalOperation` pre-dispatch state & `OUTCOME_UNKNOWN -> REQUIRES_RECONCILIATION` crash protocol | `COMP-06`, `COMP-04`, `COMP-10` | `CON-ADR-015` |
+| `ARCH-INV-006`–`008` | *(Proposed Architecture Constraints)* Replay purity (`cached_replay`), no historical approval reuse, strict `ReplayPolicyOverride` governance | `COMP-04`, `COMP-06`, `COMP-07` | `CON-ADR-010`, `CON-ADR-015` |
+| `ARCH-INV-009` | *(Proposed Architecture Constraint)* Atomic pre-dispatch budget reservation & orphaned reservation release | `COMP-09`, `COMP-10`, `COMP-04` | `CON-ADR-005` |
 
 *(Unmapped PRD Requirements: None — all `FR-001`–`FR-076`, `SEC-001`–`SEC-010`, `NFR-001`–`NFR-010`, and `UX-001`–`UX-006` map to explicit components and ADRs.)*

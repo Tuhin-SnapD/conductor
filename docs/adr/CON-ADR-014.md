@@ -4,6 +4,7 @@
 **Title:** Workspace-Scoped Schema Design in V1 (`default` Workspace) Enabling Non-Breaking Multi-Tenant RBAC in V2  
 **Status:** Proposed  
 **Date:** 2026-12-15  
+**Revision:** 1.2 (Hardened per `TASK 003B`: explicit repository interface enforcement & API key security alignment)  
 **Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §2.7, §9, §12  
 
 ---
@@ -32,8 +33,8 @@ Per `CON-PRD-001` §5.2 (`Capability 20`), multi-user and multi-workspace suppor
 Adopt **Option A**: Include `workspace_id`, `project_id`, and `actor_id` in core entities, `MemoryRecord` scopes, `ToolPermission`, and `AuditEvent` from Day 1, backed by scoped token/API-key auth in V1 (`SEC-006`), and layer OIDC + RBAC (`Admin`, `Author`, `Approver`, `Viewer`) + optional row-level security in V2.
 
 ## Consequences
-- Every repository method accepts `workspace_id` explicitly—never relying on implicit global queries.
-- V1 single-operator setups initialize a default workspace seamlessly on first boot.
+- Every repository method in `COMP-10` requires an explicit `workspace_id` argument (or typed `WorkspaceScope` dependency) enforced by static typing and automated cross-workspace isolation tests—preventing ambient/unscoped queries even in V1 single-operator `default` workspace mode.
+- V1 API keys (`cnd_live_<key_id>_<secret>`) use HMAC-SHA256 hashing, least-privilege scopes (including `reconciliations:decide`), overlapping rotation windows, and immediate revocation (`CON-ARCH-001` §12).
 
 ## Risks
 - A V1 developer forgetting to filter a query by `workspace_id`, creating latent V2 tenant-isolation bugs. *Mitigation:* Enforce `workspace_id` as a required parameter on all `COMP-10` repository interfaces and add cross-workspace isolation tests early.

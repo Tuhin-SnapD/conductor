@@ -4,7 +4,8 @@
 **Title:** Transactional DB-Backed Task Queue & Outbox for MVP/V1 with Pluggable Broker Adapter  
 **Status:** Proposed  
 **Date:** 2026-12-15  
-**Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §2.3, §13, §14.2  
+**Revision:** 1.2 (Hardened per `TASK 003B`: explicit distinction among TaskQueue, OutboxEvent, OutboxDispatcher, and external broker)  
+**Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §2.3, §4.6, §13, §14.2  
 
 ---
 
@@ -32,8 +33,9 @@ Conductor requires asynchronous task dispatch across worker slots, parallel bran
 Adopt **Option A**: DB-backed leased task queue + transactional `ExecutionEvent` table for MVP/V1 (using PostgreSQL `LISTEN/NOTIFY` + fallback poll in prod, async in-memory signal + SQLite in local mode), cleanly abstracted behind `TaskQueue` and `EventStream` interfaces.
 
 ## Consequences
-- Every state change and spawned child task commits atomically with zero phantom or orphaned jobs.
-- SSE streams tail `ExecutionEvent` rows by monotonic `seq_no` with trivial `Last-Event-ID` resume.
+- Every state change, spawned `Task` row (`TaskQueue` leased via `FOR UPDATE SKIP LOCKED`), and `OutboxEvent` commits atomically in one ACID transaction.
+- **Clear Role Separation:** `TaskQueue` (`tasks` table) drives worker claiming/leasing with `fence_token`; `OutboxEvent` persists domain/telemetry events atomically; `OutboxDispatcher` relays unpublished `OutboxEvent` rows (`published_at IS NULL`) to SSE streams and optional external brokers (e.g., Redis Streams when V1+/V2 throughput exceeds DB polling/NOTIFY limits).
+- Consumers deduplicate at-least-once deliveries via `(task_id, attempt_no)`, `fence_token`, and `(run_id, seq_no)`. Poison tasks exceeding `max_delivery_attempts` transition to `DEAD_LETTER`.
 
 ## Risks
 - DB polling load if worker count grows very large in V2. *Mitigation:* Use `LISTEN/NOTIFY` wakeup in PostgreSQL and swap in a Redis Streams / NATS `TaskQueue` adapter when throughput benchmarks justify it.

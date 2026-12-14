@@ -4,6 +4,7 @@
 **Title:** Tiered Scoped Memory Model with Explicit Write Policies and Hybrid Retrieval  
 **Status:** Proposed  
 **Date:** 2026-12-15  
+**Revision:** 1.2 (Hardened per `TASK 003B`: non-atomic multi-surface deletion via durable `MemoryDeletionJob`)  
 **Related Spec:** [CON-ARCH-001](../architecture/CON-ARCH-001.md) §6  
 
 ---
@@ -33,7 +34,8 @@ Adopt **Option A**: Implement the tiered memory architecture (`COMP-08`) over `M
 
 ## Consequences
 - No raw agent output becomes long-term memory automatically unless configured (`post_verification` or `approval_gated`).
-- Every retrieval enforces mandatory scope + `trust_tier` filtering before ranking and caches retrieved `memory_ids` for deterministic replay (`PDEC-004`).
+- Every retrieval enforces mandatory scope + `trust_tier` + `deleted_at IS NULL` filtering before ranking and caches retrieved `memory_ids` for deterministic replay (`PDEC-004`).
+- **Durable Multi-Surface Deletion (`CON-ARCH-001` §6.2):** Deletion across all 7 surfaces is **not** falsely assumed atomic in a single transaction. Instead, immediate primary tombstoning blocks all reads atomically, while a durable `MemoryDeletionJob` tracks asynchronous surface completion (`primary`, `embeddings`, `indexes`, `caches`, `replay_snapshots`, `artifacts`, `backups` expiry tracking) with per-surface retries and `AuditEvent` logging.
 
 ## Risks
 - Embedding model changes invalidating vector space across upgrades. *Mitigation:* Record `embedding_model_id` and `embedding_dim` on each `MemoryRecord` to support background re-indexing.
